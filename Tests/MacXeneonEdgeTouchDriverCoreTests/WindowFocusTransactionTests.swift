@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 @testable import MacXeneonEdgeTouchDriverCore
 import XCTest
@@ -177,17 +178,129 @@ final class WindowFocusTransactionTests: XCTestCase {
         XCTAssertEqual(failures, 1)
         XCTAssertEqual(h.activations, ["browser-window", "mail-compose-window"])
     }
+
+    func testNonActivatingPanelCompletesWithoutStealingOrRestoringFocus() {
+        let h = FocusHarness()
+        h.resolved = "stream-deck-panel"
+        h.nonActivating.insert("stream-deck-panel")
+        h.transaction.capture()
+        var result: Bool?
+        h.transaction.prepare(at: point) { result = $0 }
+        XCTAssertEqual(result, true)
+        XCTAssertTrue(h.activations.isEmpty)
+        XCTAssertTrue(h.transaction.ownsFocus())
+        h.transaction.restore()
+        XCTAssertTrue(h.activations.isEmpty)
+    }
+
+    func testNonActivatingPanelAllowsContinuationWhileMainFocusIsUnchanged() {
+        let h = FocusHarness()
+        h.resolved = "stream-deck-panel"
+        h.nonActivating.insert("stream-deck-panel")
+        h.transaction.capture()
+        var firstResult: Bool?
+        h.transaction.prepare(at: point) { firstResult = $0 }
+        var secondResult: Bool?
+        h.transaction.prepare(at: point) { secondResult = $0 }
+        XCTAssertEqual(firstResult, true)
+        XCTAssertEqual(secondResult, true)
+        XCTAssertTrue(h.activations.isEmpty)
+    }
+
+    func testNonActivatingPanelRespectsFocusSwitchTriggeredByAction() {
+        let h = FocusHarness()
+        h.resolved = "stream-deck-panel"
+        h.nonActivating.insert("stream-deck-panel")
+        h.transaction.capture()
+        var result: Bool?
+        h.transaction.prepare(at: point) { result = $0 }
+        XCTAssertEqual(result, true)
+        // Clicking the panel switched focus to another app.
+        h.focused = "obs-window"
+        XCTAssertFalse(h.transaction.ownsFocus())
+        h.transaction.restore()
+        XCTAssertTrue(h.activations.isEmpty)
+    }
+
+    func testNonActivatingPanelHandoffRestoresOriginalBorrowedFocus() {
+        let first = FocusHarness()
+        first.transaction.capture()
+        first.transaction.prepare(at: point) { _ in }
+        first.focused = "browser-window"
+        first.advance(to: 0.02)
+
+        let second = FocusHarness()
+        second.focused = "browser-window"
+        second.resolved = "stream-deck-panel"
+        second.nonActivating.insert("stream-deck-panel")
+        second.transaction.capture(inheriting: first.transaction)
+        var result: Bool?
+        second.transaction.prepare(at: point) { result = $0 }
+        XCTAssertEqual(result, true)
+        XCTAssertTrue(second.activations.isEmpty)
+
+        second.transaction.restore()
+        XCTAssertEqual(second.activations, ["mail-compose-window"])
+    }
+
+    func testNonActivatingPanelClassificationMatchesDocumentedPoliciesAndLayers() {
+        let normalLayer = CGWindowLevelForKey(.normalWindow)
+        XCTAssertFalse(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .accessory,
+            subrole: kAXStandardWindowSubrole,
+            windowLayer: 8,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertFalse(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .accessory,
+            subrole: nil,
+            windowLayer: -2_147_483_601,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertTrue(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .accessory,
+            subrole: kAXStandardWindowSubrole,
+            windowLayer: normalLayer,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertFalse(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .prohibited,
+            subrole: kAXStandardWindowSubrole,
+            windowLayer: normalLayer,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertFalse(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .regular,
+            subrole: kAXFloatingWindowSubrole,
+            windowLayer: normalLayer,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertFalse(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .regular,
+            subrole: kAXSystemFloatingWindowSubrole,
+            windowLayer: normalLayer,
+            normalWindowLayer: normalLayer
+        ))
+        XCTAssertTrue(AXFocusRestorer.windowRequiresActivation(
+            activationPolicy: .regular,
+            subrole: kAXStandardWindowSubrole,
+            windowLayer: normalLayer,
+            normalWindowLayer: normalLayer
+        ))
+    }
 }
 
 private final class FocusHarness {
     var focused: String? = "mail-compose-window"
     var resolved: String? = "browser-window"
+    var nonActivating: Set<String> = []
     var activations: [String] = []
     var time: TimeInterval = 0
     var work: [(TimeInterval, () -> Void)] = []
     lazy var transaction = WindowFocusTransaction<String>(
         focusedWindow: { [unowned self] in self.focused },
         windowAtPoint: { [unowned self] _ in self.resolved },
+        requiresActivation: { [unowned self] in !self.nonActivating.contains($0) },
         activate: { [unowned self] in self.activations.append($0) },
         schedule: { [unowned self] delay, action in self.work.append((self.time + delay, action)) },
         now: { [unowned self] in self.time }
