@@ -3,20 +3,27 @@ import Foundation
 
 /// Queue-confined focus ownership and bounded activation, independent of AX.
 final class WindowFocusTransaction<Window: Equatable> {
+    private enum PreparedTarget {
+        case activatable(Window)
+        case nonActivating(expectedFocus: Window?)
+    }
+
     private let focusedWindow: () -> Window?
     private let windowAtPoint: (CGPoint) -> Window?
+    private let requiresActivation: (Window) -> Bool
     private let activate: (Window) -> Void
     private let schedule: (TimeInterval, @escaping () -> Void) -> Void
     private let now: () -> TimeInterval
     private let timeout: TimeInterval
     private var generation: UInt64 = 0
     private var captured: Window?
-    private var target: Window?
+    private var target: PreparedTarget?
     private var initialFocus: Window?
 
     init(
         focusedWindow: @escaping () -> Window?,
         windowAtPoint: @escaping (CGPoint) -> Window?,
+        requiresActivation: @escaping (Window) -> Bool = { _ in true },
         activate: @escaping (Window) -> Void,
         schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -24,6 +31,7 @@ final class WindowFocusTransaction<Window: Equatable> {
     ) {
         self.focusedWindow = focusedWindow
         self.windowAtPoint = windowAtPoint
+        self.requiresActivation = requiresActivation
         self.activate = activate
         self.schedule = schedule
         self.now = now
@@ -43,7 +51,7 @@ final class WindowFocusTransaction<Window: Equatable> {
         cancelPreparation()
         let originalFocus = focusedWindow()
         // A continuation must not reclaim focus after the user changes windows.
-        if let target, originalFocus != target {
+        if target != nil, !ownsFocus(current: originalFocus) {
             completion(false)
             return
         }
@@ -55,7 +63,12 @@ final class WindowFocusTransaction<Window: Equatable> {
             completion(false)
             return
         }
-        target = resolved
+        if !requiresActivation(resolved) {
+            target = .nonActivating(expectedFocus: originalFocus)
+            completion(true)
+            return
+        }
+        target = .activatable(resolved)
         if originalFocus == resolved {
             completion(true)
             return
@@ -82,8 +95,15 @@ final class WindowFocusTransaction<Window: Equatable> {
     }
 
     func ownsFocus() -> Bool {
-        guard let target else { return false }
-        return focusedWindow() == target
+        ownsFocus(current: focusedWindow())
+    }
+
+    private func ownsFocus(current: Window?) -> Bool {
+        switch target {
+        case .activatable(let window): current == window
+        case .nonActivating(let expectedFocus): current == expectedFocus
+        case nil: false
+        }
     }
 
     func cancelPreparation() { generation &+= 1 }

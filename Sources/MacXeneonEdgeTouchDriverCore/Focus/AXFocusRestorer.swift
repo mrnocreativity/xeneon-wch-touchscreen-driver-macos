@@ -9,6 +9,7 @@ public final class AXFocusRestorer: FocusRestorer {
         let application: AXUIElement
         let window: AXUIElement
         let processIdentifier: pid_t
+        let requiresActivation: Bool
 
         static func == (lhs: Window, rhs: Window) -> Bool {
             lhs.processIdentifier == rhs.processIdentifier && CFEqual(lhs.window, rhs.window)
@@ -20,6 +21,7 @@ public final class AXFocusRestorer: FocusRestorer {
     private lazy var transaction = WindowFocusTransaction<Window>(
         focusedWindow: { [weak self] in self?.focusedWindow() },
         windowAtPoint: { [weak self] in self?.window(at: $0) },
+        requiresActivation: { $0.requiresActivation },
         activate: { [weak self] in self?.activate($0) },
         schedule: { delay, action in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action) }
     )
@@ -94,13 +96,81 @@ public final class AXFocusRestorer: FocusRestorer {
         let application = AXUIElementCreateApplication(processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.05)
         AXUIElementSetMessagingTimeout(window, 0.05)
-        return Window(application: application, window: window, processIdentifier: processIdentifier)
+        let requiresActivation = requiresActivation(for: window, processIdentifier: processIdentifier, at: point)
+        return Window(
+            application: application,
+            window: window,
+            processIdentifier: processIdentifier,
+            requiresActivation: requiresActivation
+        )
     }
 
     private func makeWindow(application: AXUIElement, window: AXUIElement) -> Window? {
         var processIdentifier = pid_t()
         guard AXUIElementGetPid(application, &processIdentifier) == .success else { return nil }
-        return Window(application: application, window: window, processIdentifier: processIdentifier)
+        return Window(
+            application: application,
+            window: window,
+            processIdentifier: processIdentifier,
+            requiresActivation: true
+        )
+    }
+
+    static func windowRequiresActivation(
+        activationPolicy: NSApplication.ActivationPolicy?,
+        subrole: String?,
+        windowLayer: Int32?,
+        normalWindowLayer: Int32 = CGWindowLevelForKey(.normalWindow)
+    ) -> Bool {
+        if subrole == kAXFloatingWindowSubrole || subrole == kAXSystemFloatingWindowSubrole {
+            return false
+        }
+        switch activationPolicy {
+        case .prohibited:
+            return false
+        case .accessory:
+            if let windowLayer, windowLayer != normalWindowLayer {
+                return false
+            }
+            return true
+        case .regular, .none:
+            return true
+        @unknown default:
+            return true
+        }
+    }
+
+    private func requiresActivation(for window: AXUIElement, processIdentifier: pid_t, at point: CGPoint) -> Bool {
+        let activationPolicy = NSRunningApplication(processIdentifier: processIdentifier)?.activationPolicy
+        let layer = activationPolicy == .accessory ? windowLayer(for: processIdentifier, at: point) : nil
+        if !Self.windowRequiresActivation(activationPolicy: activationPolicy, subrole: nil, windowLayer: layer) {
+            return false
+        }
+        return Self.windowRequiresActivation(
+            activationPolicy: activationPolicy,
+            subrole: copyStringAttribute(window, attribute: kAXSubroleAttribute),
+            windowLayer: layer
+        )
+    }
+
+    private func windowLayer(for processIdentifier: pid_t, at point: CGPoint) -> Int32? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == processIdentifier,
+                  let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+                  alpha > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.contains(point),
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.int32Value else {
+                continue
+            }
+            return layer
+        }
+        return nil
     }
 
     private func activate(_ target: Window) {
@@ -118,5 +188,11 @@ public final class AXFocusRestorer: FocusRestorer {
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
+    }
+
+    private func copyStringAttribute(_ element: AXUIElement, attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? String
     }
 }
